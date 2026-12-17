@@ -29,11 +29,13 @@ your application's needs.
 
 
 import argparse
+import json
 import math
 import struct
 import sys
 import time
 import types
+from datetime import datetime, timezone
 from enum import IntEnum
 from typing import Union
 
@@ -52,6 +54,7 @@ from signaloid_utilities.c0sd.interface import (
     C0microSDPlusInterface,
     C0SDBaseInterface,
     C0SDInterface,
+    CoreStopped,
 )
 
 
@@ -369,6 +372,179 @@ def run_and_get_results(
             )
 
     return result_buffer
+
+
+# Benchmarking. The device runs a command's kernel `iterations` times when
+# the upper 16 bits of the command register hold `iterations - 1`, so that
+# the host's overhead is paid once per command, not once per iteration.
+
+MAX_DEVICE_ITERATIONS = 0x10000
+
+
+def encode_command_register(command_id: int, iterations: int) -> int:
+    """
+    Build the 32-bit value to write into the device's command register.
+
+    The lower 16 bits hold the command id; the upper 16 bits hold the
+    iteration count, biased by one so that an upper half of 0 still runs
+    the kernel once.
+    """
+    if not 1 <= iterations <= MAX_DEVICE_ITERATIONS:
+        raise ValueError(
+            f"iterations must be between 1 and {MAX_DEVICE_ITERATIONS}, "
+            f"got {iterations}"
+        )
+    if not 0 <= command_id <= 0xFFFF:
+        raise ValueError(f"command_id must fit in 16 bits, got {command_id}")
+
+    return ((iterations - 1) & 0xFFFF) << 16 | (command_id & 0xFFFF)
+
+
+class InvalidCommandError(RuntimeError):
+    """The device returned the Invalid command status."""
+
+
+# Seconds between checks that the core still runs, while it calculates.
+# Each check reads two registers, which would delay seeing Done if it ran
+# on every poll.
+CORE_CHECK_INTERVAL = 0.25
+
+
+def run_and_measure_device(
+    compute_module: SignaloidComputeModuleInterface,
+    command_value: int,
+    timeout: float = 5.0,
+) -> float:
+    """
+    Issue ``command_value`` to the device and return the elapsed time, in
+    seconds, between sending the command and observing the Done status.
+
+    The inputs must already be in the input buffer. After the measurement,
+    the device is returned to the WaitingForCommand state, as
+    ``send_command`` does. ``timeout`` applies only while the device has
+    not started the command.
+
+    Raises ``InvalidCommandError`` if the device rejects the command,
+    ``TimeoutError`` if it does not start it within ``timeout``, and, on the
+    C0-microSD+ and C0-SD, ``CoreStopped`` if the core stops or traps while
+    calculating. Each of them withdraws the command first.
+    """
+    if isinstance(compute_module, C0microSDSignaloidSoCInterface):
+        write_command = compute_module.send_signaloid_soc_command
+        get_status = compute_module.get_signaloid_soc_status
+        trap_before = None
+    else:
+        write_command = compute_module.set_command
+        get_status = compute_module.get_status
+        # The trap registers keep an earlier trap until the SoC resets, so
+        # only a change from this snapshot is a new trap.
+        trap_before = compute_module.get_trap_status()
+
+    start_time = time.perf_counter()
+    next_core_check = start_time + CORE_CHECK_INTERVAL
+    write_command(command_value)
+    while True:
+        status = get_status()
+        now = time.perf_counter()
+        if status == C0Status.Done:
+            break
+        if status == C0Status.InvalidCommand:
+            # Clear the command, so that the firmware waits for the next one.
+            write_command(0)
+            raise InvalidCommandError("Device returned 'Invalid command'.")
+        if status == C0Status.WaitingForCommand:
+            if now - start_time > timeout:
+                # Withdraw the command, so that the device does not run it
+                # after the host has given up.
+                write_command(0)
+                raise TimeoutError("Device did not start the command.")
+        elif trap_before is not None and now >= next_core_check:
+            next_core_check = now + CORE_CHECK_INTERVAL
+            # A trap resets the core but leaves STATUS at Calculating. CONFIG
+            # is read first: the trap handler records the trap before it
+            # resets the core.
+            running = compute_module.soc_is_running()
+            trap = compute_module.get_trap_status()
+            if not running or trap != trap_before:
+                write_command(0)
+                raise CoreStopped(*trap)
+    end_time = now
+
+    while get_status() != C0Status.WaitingForCommand:
+        write_command(0)
+
+    return end_time - start_time
+
+
+def iteration_count(text: str) -> int:
+    """
+    Parse an iteration count for ``--iterations``, as argparse type.
+    """
+    iterations = int(text)
+    if not 1 <= iterations <= MAX_DEVICE_ITERATIONS:
+        raise argparse.ArgumentTypeError(
+            f"must be between 1 and {MAX_DEVICE_ITERATIONS}, got {iterations}"
+        )
+    return iterations
+
+
+def benchmark_args(
+    parser: argparse.ArgumentParser,
+    default_iterations: int = 20,
+) -> None:
+    """
+    The benchmarking command line arguments shared by the applications.
+    """
+
+    parser.add_argument(
+        "--benchmark",
+        default=False,
+        action="store_true",
+        help="Enable benchmarking mode: run the kernel --iterations times "
+        "on the device in one command, and report the time from issuing "
+        "the command until status=Done, and per iteration.",
+    )
+
+    parser.add_argument(
+        "--iterations",
+        type=iteration_count,
+        default=default_iterations,
+        help="Number of times the device repeats the kernel for one command "
+        f"(1 to {MAX_DEVICE_ITERATIONS}). Default: {default_iterations}",
+    )
+
+    parser.add_argument(
+        "--benchmark-json",
+        metavar="FILE",
+        default=None,
+        help="Also write the measurement (command, iterations, seconds from "
+        "issuing the command until status=Done, UTC timestamp) as JSON to "
+        "FILE. Implies --benchmark.",
+    )
+
+
+def write_benchmark_json(
+    path: str,
+    command: str,
+    iterations: int,
+    seconds: float,
+) -> None:
+    """
+    Write one measurement of ``run_and_measure_device`` as a JSON object.
+    """
+    with open(path, "w") as file:
+        json.dump(
+            {
+                "command": command,
+                "iterations": iterations,
+                "seconds": seconds,
+                "timestamp": datetime.now(timezone.utc).isoformat(
+                    timespec="seconds"
+                ),
+            },
+            file,
+        )
+        file.write("\n")
 
 
 def create_input_buffer(
