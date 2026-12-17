@@ -164,11 +164,11 @@ writeUxBinary(float result, volatile uint8_t * buffer, uint32_t bufferBytes)
  */
 
 void
-handleOperations(SignaloidSoCCommand command)
+handleOperations(uint16_t command, uint32_t iterationCount)
 {
 	float   inputDistributionA;
 	float   inputDistributionB;
-	float   result;
+	float   result = 0.0f;
 
 	/*
 	 *	Set status to inform host that calculation will start
@@ -216,28 +216,45 @@ handleOperations(SignaloidSoCCommand command)
 	);
 
 	/*
-	 *	Calculate
+	 *	Calculate, `iterationCount` times (once, unless the host benchmarks
+	 *	it). Inputs are read once before the loop and the result written
+	 *	once after it, so that only the operation is repeated.
 	 */
-	switch (command)
+	for (uint32_t iteration = 0; iteration < iterationCount; iteration++)
 	{
-		case kCalculateAddition:
-			result = inputDistributionA + inputDistributionB;
-			break;
+		/*
+		 *	Tell the compiler that the inputs may have changed, so that it
+		 *	does not move the loop-invariant operation out of the loop.
+		 */
+		__asm__ volatile ("" : : "r" (&inputDistributionA), "r" (&inputDistributionB) : "memory");
 
-		case kCalculateSubtraction:
-			result = inputDistributionA - inputDistributionB;
-			break;
+		switch (command)
+		{
+			case kCalculateAddition:
+				result = inputDistributionA + inputDistributionB;
+				break;
 
-		case kCalculateMultiplication:
-			result = inputDistributionA * inputDistributionB;
-			break;
+			case kCalculateSubtraction:
+				result = inputDistributionA - inputDistributionB;
+				break;
 
-		case kCalculateDivision:
-			result = inputDistributionA / inputDistributionB;
-			break;
+			case kCalculateMultiplication:
+				result = inputDistributionA * inputDistributionB;
+				break;
 
-		default:
-			break;
+			case kCalculateDivision:
+				result = inputDistributionA / inputDistributionB;
+				break;
+
+			default:
+				break;
+		}
+
+		/*
+		 *	Tell the compiler that the result is used, so that it keeps
+		 *	every iteration's operation instead of only the last one.
+		 */
+		__asm__ volatile ("" : : "r" (&result) : "memory");
 	}
 
 	/*
@@ -264,7 +281,7 @@ handleOperations(SignaloidSoCCommand command)
 }
 
 void
-handleSampling(void)
+handleSampling(uint32_t iterationCount)
 {
 	float generatedDistribution = UxHwFloatDistFromWeightedSamples(weightedSamples, kWeightedSampleCount);
 
@@ -300,7 +317,16 @@ handleSampling(void)
 		return;
 	}
 
-	UxHwFloatSampleBatch(generatedDistribution, (float *) kC0HALOutputBufferFloat, kC0HALInputBufferUint32[2]);
+	/*
+	 *	Sample `iterationCount` times (once, unless the host benchmarks it).
+	 *	The sample count is read from the input buffer once, and each batch
+	 *	overwrites the previous one in the output buffer.
+	 */
+	const uint32_t	sampleCount = kC0HALInputBufferUint32[2];
+	for (uint32_t iteration = 0; iteration < iterationCount; iteration++)
+	{
+		UxHwFloatSampleBatch(generatedDistribution, (float *) kC0HALOutputBufferFloat, sampleCount);
+	}
 
 	/*
 	 *	Turn off status LED
@@ -314,8 +340,16 @@ handleSampling(void)
 }
 
 void
-handleCommand(SignaloidSoCCommand command)
+handleCommand(uint32_t commandRegisterValue)
 {
+	/*
+	 *	The lower 16 bits of the command register hold the command, and the
+	 *	upper 16 bits how many times to run its kernel, minus one, so that a
+	 *	plain command id runs it once. The host's `--benchmark` sets them.
+	 */
+	const uint16_t  command         = (uint16_t) (commandRegisterValue & 0xFFFFu);
+	const uint32_t  iterationCount  = ((commandRegisterValue >> 16) & 0xFFFFu) + 1;
+
 	switch (command)
 	{
 		/*
@@ -325,11 +359,11 @@ handleCommand(SignaloidSoCCommand command)
 		case kCalculateSubtraction:
 		case kCalculateMultiplication:
 		case kCalculateDivision:
-			handleOperations(command);
+			handleOperations(command, iterationCount);
 			break;
 
 		case kCalculateSample:
-			handleSampling();
+			handleSampling(iterationCount);
 			break;
 
 		default:

@@ -24,21 +24,25 @@
 
 import argparse
 import signal
-import time
+import sys
 from enum import IntEnum
 
 import argcomplete
 from app_helpers import (
+    benchmark_args,
     compute_module_args,
     create_input_buffer,
+    deinit_compute_module,
+    encode_command_register,
     init_compute_module,
     parse_output_buffer,
     print_output_values,
     run_and_get_results,
+    run_and_measure_device,
     sigint_handler,
     unpack_floats,
+    write_benchmark_json,
 )
-from tqdm import tqdm
 
 
 class Commands(IntEnum):
@@ -130,22 +134,12 @@ def parse_arguments(
         required=False,
     )
 
-    parser.add_argument(
-        "--benchmark",
-        default=False,
-        action="store_true",
-        help="Enable benchmarking",
-    )
-
-    parser.add_argument(
-        "--iterations",
-        type=int,
-        default=20,
-        help="Benchmarking iterations. Default: 20",
-    )
+    benchmark_args(parser=parser)
 
     argcomplete.autocomplete(parser)
     args = parser.parse_args(explicit_args)
+    if args.benchmark_json is not None:
+        args.benchmark = True
     return args
 
 
@@ -180,33 +174,48 @@ def main(explicit_args: list[str] | None = None):
         )
 
     if args.benchmark:
-        iterations = args.iterations
+        # One command runs the kernel --iterations times on the device, so
+        # the host's overhead is paid once, not once per iteration.
+        try:
+            compute_module.write_input_buffer(input_buffer)
+            device_time = run_and_measure_device(
+                compute_module=compute_module,
+                command_value=encode_command_register(
+                    command_id=command_value,
+                    iterations=args.iterations,
+                ),
+            )
+            result_buffer = compute_module.read_output_buffer()
+        except Exception as e:
+            sys.exit(
+                f"\n[Error] An error occurred while calculating: \n"
+                f"{e}\n"
+                f"Aborting.",
+            )
+        finally:
+            if args.stop_on_exit:
+                deinit_compute_module(compute_module=compute_module)
+
+        print(
+            f"Benchmark: {args.iterations} iteration(s), "
+            f"total device time {device_time * 1000:.3f} ms, "
+            f"per iteration {device_time / args.iterations * 1000:.4f} ms"
+        )
+        if args.benchmark_json is not None:
+            write_benchmark_json(
+                path=args.benchmark_json,
+                command=Commands(command_value).name,
+                iterations=args.iterations,
+                seconds=device_time,
+            )
     else:
-        iterations = 1
-
-    totalDuration: float = 0
-    result_buffer = bytes()
-    for _ in tqdm(range(iterations), disable=not args.benchmark):
-        startTime = time.perf_counter()
-
         # Run the calculation and get the results
         result_buffer = run_and_get_results(
             compute_module=compute_module,
             command_value=command_value,
             input_buffer=input_buffer,
             stop_on_exit=args.stop_on_exit,
-            verbose=not args.benchmark,
-        )
-
-        endTime = time.perf_counter()
-        iterationTime = endTime - startTime
-        totalDuration += iterationTime
-
-    if args.benchmark:
-        meanTime = totalDuration / iterations
-        print(
-            f"Mean execution time over {iterations} ",
-            f"iterations: {meanTime:.6f} seconds",
+            verbose=True,
         )
 
     if (
